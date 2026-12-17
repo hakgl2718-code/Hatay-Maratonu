@@ -1439,7 +1439,7 @@ export function buildPatrolOfficerMesh(
     pos: startPos,
     yaw: 0,
     walkPhase: Math.random() * 6,
-    speed: 2.35,
+    speed: 3.45,
     label,
   };
 }

@@ -2488,7 +2488,56 @@ export function validateVehicleWallClearance(
   };
 }
 
+export type FreeRoamEntityLod = 'full' | 'throttled' | 'frozen' | 'hidden';
 
+export const FREE_ROAM_LOD_FULL_DIST_SQ = 65 * 65;
+export const FREE_ROAM_LOD_THROTTLED_DIST_SQ = 135 * 135;
+export const FREE_ROAM_LOD_VISIBLE_DIST_SQ = 215 * 215;
 
+export function computeFreeRoamEntityLod(distSq: number): FreeRoamEntityLod {
+  if (distSq <= FREE_ROAM_LOD_FULL_DIST_SQ) return 'full';
+  if (distSq <= FREE_ROAM_LOD_THROTTLED_DIST_SQ) return 'throttled';
+  if (distSq <= FREE_ROAM_LOD_VISIBLE_DIST_SQ) return 'frozen';
+  return 'hidden';
+}
 
+export function isSpatialCellVisible(
+  cellCenterX: number,
+  cellCenterZ: number,
+  focusX: number,
+  focusZ: number,
+  rangeMeters = 285,
+): boolean {
+  return (
+    Math.abs(cellCenterX - focusX) <= rangeMeters &&
+    Math.abs(cellCenterZ - focusZ) <= rangeMeters
+  );
+}
 
+export function getColliderGridKeys(
+  minX: number,
+  maxX: number,
+  minZ: number,
+  maxZ: number,
+  cellSize = 64,
+): string[] {
+  const gx0 = Math.floor(minX / cellSize);
+  const gx1 = Math.floor(maxX / cellSize);
+  const gz0 = Math.floor(minZ / cellSize);
+  const gz1 = Math.floor(maxZ / cellSize);
+  const keys: string[] = [];
+  for (let gx = gx0; gx <= gx1; gx++) {
+    for (let gz = gz0; gz <= gz1; gz++) {
+      keys.push(`${gx}:${gz}`);
+    }
+  }
+  return keys;
+}
+
+export function getPointColliderCellKey(
+  x: number,
+  z: number,
+  cellSize = 64,
+): string {
+  return `${Math.floor(x / cellSize)}:${Math.floor(z / cellSize)}`;
+}

@@ -308,8 +308,8 @@ export const FREE_ROAM_FOLLOW_HEIGHT = 2.85;
 export const FREE_ROAM_FOLLOW_SIDE = 0.55;
 export const FREE_ROAM_LOOK_AHEAD = 3.2;
 export const FREE_ROAM_LOOK_Y = 1.55;
-export const FREE_ROAM_WALK_SPEED = 9.8;
-export const FREE_ROAM_SPRINT_SPEED = 16.0;
+export const FREE_ROAM_WALK_SPEED = 13.5;
+export const FREE_ROAM_SPRINT_SPEED = 23.0;
 
 // Pre-allocated scratch math objects (zero GC in render loop)
 const _mat4 = new THREE.Matrix4();
@@ -788,7 +788,7 @@ export class RunnerEngine {
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.04;
     this.renderer.setPixelRatio(
-      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 1.5),
+      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 1.25),
     );
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -3809,8 +3809,8 @@ export class RunnerEngine {
     if (this.disposed) return;
     const rawDt = this.clock.getDelta();
     const clampedDt = Math.min(Math.max(rawDt, 0.001), 0.05);
-    // Smooth dt spikes to completely eliminate frame-pacing jitter
-    this.smoothedDt = THREE.MathUtils.lerp(this.smoothedDt, clampedDt, 0.45);
+    // Keep frame-pacing smooth while reacting briskly to high-FPS recovery
+    this.smoothedDt = THREE.MathUtils.lerp(this.smoothedDt, clampedDt, 0.72);
     const dt = this.isSoftwareGl ? clampedDt : this.smoothedDt;
 
     this.sound.updateMusic(clampedDt);
@@ -4516,7 +4516,7 @@ export class RunnerEngine {
     if (this.gameState !== 'playing' || this.playMode !== 'free_roam') return;
     if (this.freeRoamControlMode !== 'npc') return;
     if (this.freeRoamGrounded) {
-      this.freeRoamVy = 8.4;
+      this.freeRoamVy = 11.4;
       this.freeRoamGrounded = false;
       this.sound.playJump();
       this.spawnBurst(this.freeRoamPos.x, 0.15, this.freeRoamPos.z, 6, 0xe7d3b5, 2.5);
@@ -4709,7 +4709,7 @@ export class RunnerEngine {
         const len = _frMoveDir.length();
         if (len > 1) _frMoveDir.divideScalar(len);
         const altitudeFactor = 1 + Math.min(1.6, this.freeRoamSpectatorPos.y / 38);
-        const flySpeed = (isSprinting ? 44 : 18) * altitudeFactor;
+        const flySpeed = (isSprinting ? 68 : 28) * altitudeFactor;
         const clampedScale = Math.min(1, len);
         this.freeRoamSpectatorPos.x += _frMoveDir.x * flySpeed * clampedScale * dt;
         this.freeRoamSpectatorPos.z += _frMoveDir.z * flySpeed * clampedScale * dt;
@@ -4718,7 +4718,7 @@ export class RunnerEngine {
       const keyAlt =
         (this.freeRoamKeys.up ? 1 : 0) - (this.freeRoamKeys.down ? 1 : 0);
       if (keyAlt !== 0) {
-        this.freeRoamSpectatorPos.y += keyAlt * 18 * dt;
+        this.freeRoamSpectatorPos.y += keyAlt * 26 * dt;
       }
 
       this.freeRoamSpectatorPos.x = THREE.MathUtils.clamp(
@@ -4895,7 +4895,7 @@ export class RunnerEngine {
         const targetYaw = Math.atan2(-_frMoveDir.x, -_frMoveDir.z);
         let diff = ((targetYaw - this.freeRoamYaw + Math.PI) % (Math.PI * 2)) - Math.PI;
         if (diff < -Math.PI) diff += Math.PI * 2;
-        this.freeRoamYaw += diff * (1 - Math.exp(-12 * dt));
+        this.freeRoamYaw += diff * (1 - Math.exp(-18 * dt));
 
         this.freeRoamWalkPhase += dt * moveSpeed * Math.max(0.45, clampedScale) * 1.45;
       } else if (hasTouchTurn) {
@@ -4905,7 +4905,7 @@ export class RunnerEngine {
       }
 
       if (!this.freeRoamGrounded && !this.freeRoamTramRide) {
-        this.freeRoamVy -= 24 * dt;
+        this.freeRoamVy -= 30 * dt;
         this.freeRoamY += this.freeRoamVy * dt;
         if (this.freeRoamY <= 0) {
           this.freeRoamY = 0;
@@ -4959,7 +4959,7 @@ export class RunnerEngine {
               ((this.freeRoamYaw - this.freeRoamFollowYaw + Math.PI) % (Math.PI * 2)) -
               Math.PI;
             if (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
-            this.freeRoamFollowYaw += yawDiff * (1 - Math.exp(-1.8 * dt));
+            this.freeRoamFollowYaw += yawDiff * (1 - Math.exp(-4.2 * dt));
           }
           const sinY = Math.sin(this.freeRoamFollowYaw);
           const cosY = Math.cos(this.freeRoamFollowYaw);
@@ -5038,9 +5038,9 @@ export class RunnerEngine {
       }
 
       const camLambda =
-        mode === 'photo_fpv' ? 14 : mode === 'landmark_showcase' ? 2.6 : 6.2;
+        mode === 'photo_fpv' ? 16 : mode === 'landmark_showcase' ? 2.6 : 10.5;
       const lookLambda =
-        mode === 'photo_fpv' ? 14 : mode === 'landmark_showcase' ? 2.8 : 7.0;
+        mode === 'photo_fpv' ? 16 : mode === 'landmark_showcase' ? 2.8 : 12.0;
       this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, _frCamGoal.x, camLambda, dt);
       this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, _frCamGoal.y, camLambda, dt);
       this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, _frCamGoal.z, camLambda, dt);
@@ -5049,8 +5049,12 @@ export class RunnerEngine {
       this.freeRoamCamLookTarget.z = THREE.MathUtils.damp(this.freeRoamCamLookTarget.z, _frLookGoal.z, lookLambda, dt);
     }
 
-    this.camera.fov = THREE.MathUtils.damp(this.camera.fov, targetFov, 5.5, dt);
-    this.camera.updateProjectionMatrix();
+    const prevFov = this.camera.fov;
+    const nextFov = THREE.MathUtils.damp(prevFov, targetFov, 7.5, dt);
+    if (Math.abs(nextFov - prevFov) > 0.005) {
+      this.camera.fov = nextFov;
+      this.camera.updateProjectionMatrix();
+    }
     this.camera.lookAt(this.freeRoamCamLookTarget);
 
     // Keep sky dome, atmospheric snow/rain, and sun shadow box centered on active 2 KM viewport
@@ -5073,7 +5077,7 @@ export class RunnerEngine {
     this.dirLight.position.set(focusPos.x + 28, 42, focusPos.z + 24);
 
     this.hudSyncTimer += dt;
-    if (this.hudSyncTimer >= 0.08) {
+    if (this.hudSyncTimer >= 0.18) {
       this.hudSyncTimer = 0;
       this.emitHud();
     }

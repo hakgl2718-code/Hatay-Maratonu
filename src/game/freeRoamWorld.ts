@@ -81,7 +81,12 @@ import {
   buildTurkishFlagPole,
   buildWaterfrontTerrace,
 } from './models';
-import { getDayPhaseInfo } from './rules';
+import {
+  computeFreeRoamEntityLod,
+  getColliderGridKeys,
+  getDayPhaseInfo,
+  isSpatialCellVisible,
+} from './rules';
 import { computeSpeakingGesturePose } from './npcDialogue';
 import type { ProceduralTexturePack } from './textures';
 import {
@@ -314,10 +319,24 @@ export class AntakyaLivingWorld {
   private readonly staticGlbNpcSlots: Array<{
     ctrl: ExternalCharacterController;
     state: 'idle' | 'talk';
+    worldPos: THREE.Vector3;
+    slot: THREE.Object3D;
+    accumDt: number;
   }> = [];
   private readonly flowingWaterMeshes: THREE.Mesh[] = [];
   private readonly playgroundSwings: THREE.Object3D[] = [];
   private readonly playgroundSeesaws: THREE.Object3D[] = [];
+  private readonly staticCells = new Map<
+    string,
+    { group: THREE.Group; centerX: number; centerZ: number; range: number }
+  >();
+  private readonly colliderGrid = new Map<string, WorldAabb[]>();
+  private readonly _colliderSeen = new Set<WorldAabb>();
+  private readonly _lodAccumMap = new Map<object, number>();
+  private lodFrameCounter = 0;
+  private cachedNpcsRoster: FreeRoamNpcSummary[] = [];
+  private lastRosterSyncSec = -1;
+  private simClockSec = 0;
   private playerExpressTram: {
     group: THREE.Group;
     wheels: THREE.Object3D[];
@@ -334,7 +353,7 @@ export class AntakyaLivingWorld {
     photo: 0,
   };
   private dayCycleTime = 0.22; // Late morning lively city routines
-  private readonly dayCycleDurationSeconds = 125;
+  private readonly dayCycleDurationSeconds = 110;
   private sirenPhase = 0;
   private controlledNpcId: CharacterId | null = null;
   private activeDialogue: {
@@ -367,12 +386,68 @@ export class AntakyaLivingWorld {
   constructor(textures: ProceduralTexturePack) {
     this.textures = textures;
     this.buildTwoKmCity(textures);
+    this.indexStaticColliders();
     this.buildCityTraffic(textures);
     this.buildAllRosterNpcs(textures);
     this.buildTitleShowcaseVignette(textures);
     void this.hydrateCharacterGlbModels(textures);
     this.root.visible = false;
     this.showcaseVignetteGroup.visible = true;
+  }
+
+  private addToStaticCell(
+    obj: THREE.Object3D,
+    x: number,
+    z: number,
+    range = 290,
+  ): void {
+    const cellSize = 160;
+    const gx = Math.floor(x / cellSize);
+    const gz = Math.floor(z / cellSize);
+    const key = `${gx}:${gz}:${range}`;
+    let cell = this.staticCells.get(key);
+    if (!cell) {
+      const group = new THREE.Group();
+      this.root.add(group);
+      cell = {
+        group,
+        centerX: (gx + 0.5) * cellSize,
+        centerZ: (gz + 0.5) * cellSize,
+        range,
+      };
+      this.staticCells.set(key, cell);
+    }
+    cell.group.add(obj);
+  }
+
+  private indexStaticColliders(): void {
+    this.colliderGrid.clear();
+    for (const box of this.colliders) {
+      const keys = getColliderGridKeys(box.minX, box.maxX, box.minZ, box.maxZ, 64);
+      for (const key of keys) {
+        let bucket = this.colliderGrid.get(key);
+        if (!bucket) {
+          bucket = [];
+          this.colliderGrid.set(key, bucket);
+        }
+        bucket.push(box);
+      }
+    }
+  }
+
+  private updateStaticCellVisibility(focusPos: THREE.Vector3): void {
+    for (const cell of this.staticCells.values()) {
+      const shouldShow = isSpatialCellVisible(
+        cell.centerX,
+        cell.centerZ,
+        focusPos.x,
+        focusPos.z,
+        cell.range,
+      );
+      if (cell.group.visible !== shouldShow) {
+        cell.group.visible = shouldShow;
+      }
+    }
   }
 
   private buildTwoKmCity(textures: ProceduralTexturePack): void {
@@ -585,7 +660,7 @@ export class AntakyaLivingWorld {
         );
         lawn.position.set(gx, 0.048, segZ);
         lawn.receiveShadow = true;
-        this.root.add(lawn);
+        this.addToStaticCell(lawn, gx, segZ, 380);
       }
     }
     // Harbiye Waterfall Park Lawn (strictly inside Harbiye block [117..208] x [630..735])
@@ -595,7 +670,7 @@ export class AntakyaLivingWorld {
     );
     harbiyeLawn.position.set(162, 0.052, 682);
     harbiyeLawn.receiveShadow = true;
-    this.root.add(harbiyeLawn);
+    this.addToStaticCell(harbiyeLawn, 162, 682, 310);
 
     // Bridge-aware river seawalls & railings (5 arched bridges sit at z = [-700, -340, -60, 180, 620])
     for (const bx of [-106, -70]) {
@@ -603,12 +678,12 @@ export class AntakyaLivingWorld {
         const bank = new THREE.Mesh(SHARED_GEO.box, embankmentMat);
         bank.scale.set(2.8, 0.72, segLen);
         bank.position.set(bx, 0.24, segZ);
-        this.root.add(bank);
+        this.addToStaticCell(bank, bx, segZ, 380);
 
         const railTop = new THREE.Mesh(SHARED_GEO.box, makeToonMat(0x334155));
         railTop.scale.set(0.18, 0.16, segLen);
         railTop.position.set(bx + (bx > -88 ? 0.8 : -0.8), 1.02, segZ);
-        this.root.add(railTop);
+        this.addToStaticCell(railTop, bx, segZ, 380);
       }
     }
 
@@ -658,7 +733,7 @@ export class AntakyaLivingWorld {
       if (isEastWest) road.rotation.y = Math.PI / 2;
       road.position.set(cx, 0.0, cz);
       road.receiveShadow = true;
-      this.root.add(road);
+      this.addToStaticCell(road, cx, cz, 320);
     };
 
     // North-South Avenue Segments sliced cleanly between East-West street edges
@@ -717,7 +792,7 @@ export class AntakyaLivingWorld {
         );
         tile.position.set(ns.x, 0.0, ew.z);
         tile.receiveShadow = true;
-        this.root.add(tile);
+        this.addToStaticCell(tile, ns.x, ew.z, 290);
       }
     }
 
@@ -731,7 +806,7 @@ export class AntakyaLivingWorld {
           cw.rotation.x = -Math.PI / 2;
           cw.scale.set(11.5, 3.4, 1);
           cw.position.set(ix, 0.025, ez + dz);
-          this.root.add(cw);
+          this.addToStaticCell(cw, ix, ez + dz, 270);
         }
         for (const dx of [-9.5, 9.5]) {
           const cw = new THREE.Mesh(SHARED_GEO.plane, crosswalkMat);
@@ -739,7 +814,7 @@ export class AntakyaLivingWorld {
           cw.rotation.z = Math.PI / 2;
           cw.scale.set(11.5, 3.4, 1);
           cw.position.set(ix + dx, 0.025, ez);
-          this.root.add(cw);
+          this.addToStaticCell(cw, ix + dx, ez, 270);
         }
       }
     }
@@ -840,13 +915,13 @@ export class AntakyaLivingWorld {
     const carsiLane = new THREE.Mesh(makeTiledGroundGeo(11, 90, 1, 5), stoneRoadMat);
     carsiLane.position.set(18, 0.048, 0);
     carsiLane.receiveShadow = true;
-    this.root.add(carsiLane);
+    this.addToStaticCell(carsiLane, 18, 0, 290);
 
     // 4. Five Full Arched Stone Bridges across the Asi River (connecting East & West Antakya)
     for (const bz of [620, 180, -60, -340, -700]) {
       const archBridge = buildFullAsiArchBridge(textures);
       archBridge.position.set(-88, -0.35, bz);
-      this.root.add(archBridge);
+      this.addToStaticCell(archBridge, -88, bz, 320);
     }
 
     // 5. Landmark Historic Monuments, Civic Institutions, Shopfronts & Living Plazas
@@ -854,7 +929,7 @@ export class AntakyaLivingWorld {
     // A) Tarihi Uzun Çarşı Kemeri & Esnaf Atölyeleri (Block-aligned inside Uzun Çarşı Plaza)
     const carsiArch = buildMonumentModel('uzun_carsi', textures);
     carsiArch.position.set(0, 0, -96);
-    this.root.add(carsiArch);
+    this.addToStaticCell(carsiArch, 0, -96, 310);
     this.colliders.push({ minX: -9.8, maxX: -7.9, minZ: -97.4, maxZ: -94.6 });
     this.colliders.push({ minX: 7.9, maxX: 9.8, minZ: -97.4, maxZ: -94.6 });
     this.customExclusions.push([-12, 12, -104, -88]);
@@ -862,7 +937,7 @@ export class AntakyaLivingWorld {
     const centralWorkshop = buildArtisanWorkshop(textures);
     centralWorkshop.position.set(28, 0, -30);
     centralWorkshop.rotation.y = -Math.PI / 2;
-    this.root.add(centralWorkshop);
+    this.addToStaticCell(centralWorkshop, 28, -30, 290);
     this.colliders.push({ minX: 23.8, maxX: 33.2, minZ: -36.5, maxZ: -23.5 });
     this.customExclusions.push([18, 38, -42, -18]);
     this.workAnchors.push(
@@ -873,7 +948,7 @@ export class AntakyaLivingWorld {
 
     const centralClock = buildStoneClockTower(textures);
     centralClock.position.set(17, 0, -44);
-    this.root.add(centralClock);
+    this.addToStaticCell(centralClock, 17, -44, 300);
     this.colliders.push({ minX: 14.8, maxX: 19.2, minZ: -46.2, maxZ: -41.8 });
 
     // B) Asi Kıyısı Çay & Kahve Bahçesi + 2 additional district cafés (cleanly inside blocks)
@@ -886,7 +961,7 @@ export class AntakyaLivingWorld {
       const cafeBuilt = buildAntakyaCafePlaza(textures);
       cafeBuilt.group.position.set(...cs.pos);
       cafeBuilt.group.rotation.y = cs.rotY;
-      this.root.add(cafeBuilt.group);
+      this.addToStaticCell(cafeBuilt.group, cs.pos[0], cs.pos[2], 290);
       cafeBuilt.group.updateMatrixWorld(true);
       for (const slot of cafeBuilt.seats) {
         const worldPos = slot.seatLocalPos.clone().applyMatrix4(cafeBuilt.group.matrixWorld);
@@ -909,7 +984,7 @@ export class AntakyaLivingWorld {
     const mainHouse = buildMonumentModel('antakya_evi', textures);
     mainHouse.position.set(-212, 0, 152);
     mainHouse.rotation.y = Math.PI;
-    this.root.add(mainHouse);
+    this.addToStaticCell(mainHouse, -212, 152, 310);
     this.colliders.push({ minX: -218, maxX: -206, minZ: 146, maxZ: 158 });
     this.homeAnchors.push(
       { pos: new THREE.Vector3(-204.5, 0, 150), yaw: -Math.PI / 2 },
@@ -928,7 +1003,7 @@ export class AntakyaLivingWorld {
       const house = buildMonumentModel('antakya_evi', textures);
       house.position.set(hx, 0, hz);
       house.rotation.y = hry;
-      this.root.add(house);
+      this.addToStaticCell(house, hx, hz, 300);
       this.colliders.push({ minX: hx - 5.2, maxX: hx + 5.2, minZ: hz - 5.6, maxZ: hz + 5.6 });
       const frontOffset = hry === Math.PI ? 6.4 : hry === 0 ? -6.4 : 0;
       const sideOffset = hry === Math.PI / 2 ? -6.4 : 0;
@@ -942,7 +1017,7 @@ export class AntakyaLivingWorld {
     const parliament = buildMonumentModel('meclis_binasi', textures);
     parliament.position.set(-300, 0, -312);
     parliament.rotation.y = Math.PI;
-    this.root.add(parliament);
+    this.addToStaticCell(parliament, -300, -312, 320);
     this.colliders.push({ minX: -306, maxX: -294, minZ: -319, maxZ: -305 });
     this.workAnchors.push(
       { pos: new THREE.Vector3(-291, 0, -314), yaw: -Math.PI / 2, label: 'Meclis Meydanı görevinde' },
@@ -952,7 +1027,7 @@ export class AntakyaLivingWorld {
     const ataturk = buildMonumentModel('ataturk_aniti', textures);
     ataturk.position.set(-260, 0, -314);
     ataturk.rotation.y = Math.PI;
-    this.root.add(ataturk);
+    this.addToStaticCell(ataturk, -260, -314, 310);
     this.colliders.push({ minX: -263, maxX: -257, minZ: -317, maxZ: -311 });
 
     // Hatay Kamu Kurum Binaları (Belediye, PTT, İtfaiye 110, 112 Acil Hastane, Polis 155, Jandarma 156)
@@ -1020,7 +1095,7 @@ export class AntakyaLivingWorld {
       const bld = buildHatayCivicLandmark(cp.kind, textures);
       bld.position.set(...cp.pos);
       bld.rotation.y = cp.rotY;
-      this.root.add(bld);
+      this.addToStaticCell(bld, cp.pos[0], cp.pos[2], 310);
       this.colliders.push({
         minX: cp.pos[0] - cp.halfW,
         maxX: cp.pos[0] + cp.halfW,
@@ -1035,13 +1110,11 @@ export class AntakyaLivingWorld {
       ]);
       if (cp.parked) {
         const parkedRig = buildEmergencyCartoonVehicle(cp.parked.vehicle, textures);
-        parkedRig.group.position.set(
-          cp.pos[0] + cp.parked.offset[0],
-          0.02,
-          cp.pos[2] + cp.parked.offset[1],
-        );
+        const px = cp.pos[0] + cp.parked.offset[0];
+        const pz = cp.pos[2] + cp.parked.offset[1];
+        parkedRig.group.position.set(px, 0.02, pz);
         parkedRig.group.rotation.y = cp.parked.yaw;
-        this.root.add(parkedRig.group);
+        this.addToStaticCell(parkedRig.group, px, pz, 280);
         this.parkedEmergencyRigs.push(parkedRig);
       }
     }
@@ -1049,7 +1122,7 @@ export class AntakyaLivingWorld {
     // 6 Şubat Hatay Anıtı · 04:17 (Cumhuriyet Meydanı kuzey cephesi)
     const feb6Memorial = buildFeb6HatayMemorial(textures);
     feb6Memorial.position.set(-184, 0, -368);
-    this.root.add(feb6Memorial);
+    this.addToStaticCell(feb6Memorial, -184, -368, 310);
     this.colliders.push({ minX: -189, maxX: -179, minZ: -373, maxZ: -363 });
     this.customExclusions.push([-196, -172, -380, -356]);
 
@@ -1113,7 +1186,7 @@ export class AntakyaLivingWorld {
       );
       arch.position.set(...ga.pos);
       arch.rotation.y = ga.rotY;
-      this.root.add(arch);
+      this.addToStaticCell(arch, ga.pos[0], ga.pos[2], 290);
     }
 
     // Antakya Cadde & Çarşı Dükkanları (Giyimciler, Ayakkabıcılar, Kafeler, Künefe, Baharat, Kitabevi)
@@ -1326,7 +1399,7 @@ export class AntakyaLivingWorld {
       const kiosk = buildAntakyaShopKiosk(sp.spec, textures);
       kiosk.position.set(...sp.pos);
       kiosk.rotation.y = sp.rotY;
-      this.root.add(kiosk);
+      this.addToStaticCell(kiosk, sp.pos[0], sp.pos[2], 280);
       pushRotatedColliders(sp.pos[0], sp.pos[2], sp.rotY, shopLocalColliders);
       this.customExclusions.push([
         sp.pos[0] - 9.5,
@@ -1348,7 +1421,7 @@ export class AntakyaLivingWorld {
         bagBColor: bagPalette[(spIdx + 2) % bagPalette.length],
         waypoints: [streetPtA, doorOutside, insideShop, doorOutside, streetPtB],
         dwellIndices: [2],
-        speed: 2.25 + (spIdx % 3) * 0.2,
+        speed: 3.15 + (spIdx % 3) * 0.25,
         startAtIdx: spIdx % 4,
         carryBothBags: true,
       });
@@ -1362,7 +1435,7 @@ export class AntakyaLivingWorld {
       const mBuilt = buildChainSupermarket(mSpec, textures);
       mBuilt.group.position.set(mSpec.x, 0, mSpec.z);
       mBuilt.group.rotation.y = mSpec.rotY;
-      this.root.add(mBuilt.group);
+      this.addToStaticCell(mBuilt.group, mSpec.x, mSpec.z, 300);
       pushRotatedColliders(mSpec.x, mSpec.z, mSpec.rotY, mBuilt.localColliders);
 
       const outsideLeft = toWorldPoint(mSpec.x, mSpec.z, mSpec.rotY, -5.5, 9.2);
@@ -1394,7 +1467,7 @@ export class AntakyaLivingWorld {
               ? [outsideLeft, doorPoint, insideAisle, doorPoint, outsideRight]
               : [outsideRight, doorPoint, insideAisle, doorPoint, outsideLeft],
           dwellIndices: [2],
-          speed: 2.3 + c * 0.25,
+          speed: 3.2 + c * 0.3,
           startAtIdx: (mIdx + c * 2) % 5,
           carryBothBags: true,
         });
@@ -1410,7 +1483,7 @@ export class AntakyaLivingWorld {
       const mallBuilt = buildShoppingMall(mallSpec, textures);
       mallBuilt.group.position.set(mallSpec.x, 0, mallSpec.z);
       mallBuilt.group.rotation.y = mallSpec.rotY;
-      this.root.add(mallBuilt.group);
+      this.addToStaticCell(mallBuilt.group, mallSpec.x, mallSpec.z, 330);
       pushRotatedColliders(mallSpec.x, mallSpec.z, mallSpec.rotY, mallBuilt.localColliders);
 
       const portalOutside = toWorldPoint(
@@ -1461,7 +1534,7 @@ export class AntakyaLivingWorld {
               ? [plazaWest, portalOutside, portalThreshold, atriumCenter, insideShopA, atriumCenter, portalThreshold, plazaEast]
               : [portalThreshold, atriumCenter, insideShopA, insideShopB, atriumCenter, portalOutside],
           dwellIndices: [4],
-          speed: 2.35 + (s % 3) * 0.2,
+          speed: 3.3 + (s % 3) * 0.28,
           startAtIdx: s % 5,
           carryBothBags: true,
         });
@@ -1475,7 +1548,7 @@ export class AntakyaLivingWorld {
     for (const station of TRAM_STATIONS) {
       const plat = buildTramStationPlatform(station, textures);
       plat.position.set(station.x, 0, station.z);
-      this.root.add(plat);
+      this.addToStaticCell(plat, station.x, station.z, 300);
     }
     const tramSpecs: Array<{ startIdx: number; direction: 1 | -1; trackZ: number }> = [
       { startIdx: 1, direction: 1, trackZ: TRAM_CORRIDOR_Z + 2.2 },
@@ -1493,7 +1566,7 @@ export class AntakyaLivingWorld {
         trackZ: ts.trackZ,
         x: st.x,
         stationIdx: ts.startIdx,
-        dwellTimer: 1.4,
+        dwellTimer: 0.9,
         speed: TRAM_CRUISE_SPEED,
       });
     }
@@ -1511,26 +1584,27 @@ export class AntakyaLivingWorld {
       const shelter = buildBusStopShelter(bs, textures);
       shelter.group.position.set(bs.x, 0, bs.z);
       shelter.group.rotation.y = bs.rotY;
-      this.root.add(shelter.group);
+      this.addToStaticCell(shelter.group, bs.x, bs.z, 290);
       this.busStops.push(shelter);
     }
 
     for (const fx of [-276, -212, -14, 14]) {
       const flag = buildTurkishFlagPole(textures, 6.2, 2.5);
-      flag.position.set(fx, 0, fx < -100 ? -324 : -78);
-      this.root.add(flag);
+      const fz = fx < -100 ? -324 : -78;
+      flag.position.set(fx, 0, fz);
+      this.addToStaticCell(flag, fx, fz, 280);
     }
 
     // E) Habib-i Neccar Camii (East Quarter block [222..323] x [66..173])
     const habibi = buildMonumentModel('habibi_neccar', textures);
     habibi.position.set(244, 0, 152);
-    this.root.add(habibi);
+    this.addToStaticCell(habibi, 244, 152, 310);
     this.colliders.push({ minX: 238, maxX: 250, minZ: 146, maxZ: 158 });
 
     const eastWorkshop = buildArtisanWorkshop(textures);
     eastWorkshop.position.set(184, 0, 154);
     eastWorkshop.rotation.y = Math.PI;
-    this.root.add(eastWorkshop);
+    this.addToStaticCell(eastWorkshop, 184, 154, 290);
     this.colliders.push({ minX: 179, maxX: 189, minZ: 149, maxZ: 159 });
     this.workAnchors.push({
       pos: new THREE.Vector3(189, 0, 154),
@@ -1541,7 +1615,7 @@ export class AntakyaLivingWorld {
     // F) St. Pierre Kilisesi (East Foothills block [452..520] x [-333..-206])
     const stPierre = buildMonumentModel('st_pierre', textures);
     stPierre.position.set(472, 0, -314);
-    this.root.add(stPierre);
+    this.addToStaticCell(stPierre, 472, -314, 320);
     this.colliders.push({ minX: 465, maxX: 479, minZ: -321, maxZ: -307 });
 
     // G) Harbiye Şelale & Sürekli Akan Su Kenarı Dürümcü Yeme Alanı (South District z=+590..+710)
@@ -1549,12 +1623,12 @@ export class AntakyaLivingWorld {
     const harbiyeFall = buildHarbiyeWaterfall(textures);
     harbiyeFall.position.set(172, 0, 676);
     harbiyeFall.rotation.y = -Math.PI * 0.15;
-    this.root.add(harbiyeFall);
+    this.addToStaticCell(harbiyeFall, 172, 676, 310);
     this.colliders.push({ minX: 164, maxX: 180, minZ: 668, maxZ: 684 });
 
     const harbiyeDurum = buildHarbiyeDurumDiningArea(textures);
     harbiyeDurum.group.position.set(154, 0, 646);
-    this.root.add(harbiyeDurum.group);
+    this.addToStaticCell(harbiyeDurum.group, 154, 646, 300);
     this.flowingWaterMeshes.push(...harbiyeDurum.waterScrolls);
     for (const c of harbiyeDurum.localColliders) {
       this.colliders.push({
@@ -1567,17 +1641,17 @@ export class AntakyaLivingWorld {
 
     const harbiyeGazebo = buildParkGazebo(textures);
     harbiyeGazebo.position.set(186, 0, 646);
-    this.root.add(harbiyeGazebo);
+    this.addToStaticCell(harbiyeGazebo, 186, 646, 275);
 
     const harbiyeTerrace = buildWaterfrontTerrace(textures, 0);
     harbiyeTerrace.position.set(-34, 0, 596);
-    this.root.add(harbiyeTerrace);
+    this.addToStaticCell(harbiyeTerrace, -34, 596, 280);
 
     // G2) Etrafı Açık, Engelsiz "Taş Su Kaynağı Meydanı" (x=36, z=118 — Central Park batı açıklığı)
     this.customExclusions.push([8, 103, 66, 173]);
     const waterSpring = buildStoneWaterSpringPlaza(textures);
     waterSpring.group.position.set(36, 0, 118);
-    this.root.add(waterSpring.group);
+    this.addToStaticCell(waterSpring.group, 36, 118, 290);
     this.flowingWaterMeshes.push(...waterSpring.waterScrolls);
     for (const c of waterSpring.localColliders) {
       this.colliders.push({
@@ -1598,7 +1672,7 @@ export class AntakyaLivingWorld {
       const pg = buildChildrensPlayground(textures);
       pg.group.position.set(pgx, 0, pgz);
       pg.group.rotation.y = pgr;
-      this.root.add(pg.group);
+      this.addToStaticCell(pg.group, pgx, pgz, 285);
       this.playgroundSwings.push(...pg.swings);
       this.playgroundSeesaws.push(pg.seesaw);
       this.customExclusions.push([pgx - 14, pgx + 14, pgz - 12, pgz + 12]);
@@ -1624,7 +1698,7 @@ export class AntakyaLivingWorld {
       const gazebo = buildParkGazebo(textures);
       gazebo.position.set(gx, 0, gz);
       gazebo.rotation.y = gry;
-      this.root.add(gazebo);
+      this.addToStaticCell(gazebo, gx, gz, 275);
       this.colliders.push({ minX: gx - 3.3, maxX: gx + 3.3, minZ: gz - 3.3, maxZ: gz + 3.3 });
     }
 
@@ -1637,7 +1711,7 @@ export class AntakyaLivingWorld {
     for (const [fx, fz] of fountainCoords) {
       const fountain = buildAntakyaStoneFountain(textures);
       fountain.position.set(fx, 0, fz);
-      this.root.add(fountain);
+      this.addToStaticCell(fountain, fx, fz, 275);
       this.colliders.push({ minX: fx - 2.3, maxX: fx + 2.3, minZ: fz - 2.3, maxZ: fz + 2.3 });
     }
 
@@ -1649,7 +1723,7 @@ export class AntakyaLivingWorld {
       const cart = buildKunefeSpiceCart(textures);
       cart.position.set(cx, 0, cz);
       cart.rotation.y = cry;
-      this.root.add(cart);
+      this.addToStaticCell(cart, cx, cz, 275);
       this.colliders.push({ minX: cx - 1.5, maxX: cx + 1.5, minZ: cz - 1.1, maxZ: cz + 1.1 });
     }
 
@@ -1691,17 +1765,17 @@ export class AntakyaLivingWorld {
       const bench = buildParkBench(textures);
       bench.position.set(bx, 0, bz);
       bench.rotation.y = bry;
-      this.root.add(bench);
+      this.addToStaticCell(bench, bx, bz, 265);
     }
 
     // G5) Parlak Yeşil Trafik Lambaları, Hız Sınırı / Yaya Geçidi / Üst-Alt Geçit Levhaları & Bulvar Geçitleri
     const overpass = buildFreeRoamPedestrianOverpass(textures);
     overpass.position.set(0, 0, 128);
-    this.root.add(overpass);
+    this.addToStaticCell(overpass, 0, 128, 300);
 
     const underpass = buildFreeRoamPedestrianUnderpass(textures);
     underpass.position.set(0, 0, -258);
-    this.root.add(underpass);
+    this.addToStaticCell(underpass, 0, -258, 300);
 
     const greenTrafficIntersections: Array<[number, number, number]> = [
       [0, -60, 0],
@@ -1720,12 +1794,12 @@ export class AntakyaLivingWorld {
       const lightA = buildTrafficLight();
       lightA.position.set(ix - 8.6, 0, iz - 8.8);
       lightA.rotation.y = 0;
-      this.root.add(lightA);
+      this.addToStaticCell(lightA, ix - 8.6, iz - 8.8, 275);
 
       const lightB = buildTrafficLight();
       lightB.position.set(ix + 8.6, 0, iz + 8.8);
       lightB.rotation.y = Math.PI;
-      this.root.add(lightB);
+      this.addToStaticCell(lightB, ix + 8.6, iz + 8.8, 275);
     }
 
     const roadSignPlacements: Array<[number, number, number, 'speed_50' | 'speed_30' | 'pedestrian' | 'overpass' | 'underpass']> = [
@@ -1750,19 +1824,19 @@ export class AntakyaLivingWorld {
       const sign = buildTrafficSignPost(sKind, textures);
       sign.position.set(sx, 0, sz);
       sign.rotation.y = sry;
-      this.root.add(sign);
+      this.addToStaticCell(sign, sx, sz, 270);
     }
 
     // H) Kuzey Bulvarı, Ulu Camii & Kaptan Paşa (North District south of z=-700 street)
     const uluCamii = buildMonumentModel('ulu_camii', textures);
     uluCamii.position.set(145, 0, -672);
-    this.root.add(uluCamii);
+    this.addToStaticCell(uluCamii, 145, -672, 310);
     this.colliders.push({ minX: 139, maxX: 151, minZ: -678, maxZ: -666 });
 
     const kaptanPasa = buildMonumentModel('kaptan_pasa', textures);
     kaptanPasa.position.set(-170, 0, -672);
     kaptanPasa.rotation.y = Math.PI;
-    this.root.add(kaptanPasa);
+    this.addToStaticCell(kaptanPasa, -170, -672, 310);
     this.colliders.push({ minX: -176, maxX: -164, minZ: -678, maxZ: -666 });
 
     // Detailed Roadside Stone Buildings & Bougainvillea Walls around outer boulevards
@@ -1779,13 +1853,13 @@ export class AntakyaLivingWorld {
       const bld = buildAntakyaBuilding(textures, i);
       bld.position.set(side * 24, 0, bz);
       if (side < 0) bld.rotation.y = Math.PI;
-      this.root.add(bld);
+      this.addToStaticCell(bld, side * 24, bz, 300);
       this.customExclusions.push([side * 24 - 12, side * 24 + 12, bz - 12, bz + 12]);
 
       if (i % 3 === 0) {
         const wall = buildBougainvilleaWall(textures, i % 2 === 0 ? 'producer' : 'civilizations');
         wall.position.set(side * 16, 0, bz + 16);
-        this.root.add(wall);
+        this.addToStaticCell(wall, side * 16, bz + 16, 280);
       }
     }
 
@@ -2097,7 +2171,7 @@ export class AntakyaLivingWorld {
       slot.position.set(tx, 0, tz);
       const tree = festive ? buildFestivePineTree(textures) : buildOliveTree(textures);
       slot.add(tree);
-      this.root.add(slot);
+      this.addToStaticCell(slot, tx, tz, 275);
       this.stylizedTreeSlots.push(slot);
     }
 
@@ -2124,7 +2198,7 @@ export class AntakyaLivingWorld {
       bulb.scale.setScalar(0.24);
       bulb.position.y = 4.55;
       slot.add(bulb);
-      this.root.add(slot);
+      this.addToStaticCell(slot, lx, lz, 275);
       this.stylizedLanternSlots.push(slot);
     }
 
@@ -2549,7 +2623,7 @@ export class AntakyaLivingWorld {
       const parked = buildCartoonCityVehicle(pKind, textures, pCol);
       parked.group.position.set(px, 0.02, pz);
       parked.group.rotation.y = pyaw;
-      this.root.add(parked.group);
+      this.addToStaticCell(parked.group, px, pz, 275);
       this.parkedCityRigs.push(parked);
     }
 
@@ -2694,7 +2768,7 @@ export class AntakyaLivingWorld {
         rig,
         waypoints: route,
         waypointIdx: nextWp,
-        speed: kind === 'dolmus' ? 11.5 : kind === 'taxi' ? 14.5 : 13.0,
+        speed: kind === 'dolmus' ? 15.5 : kind === 'taxi' ? 19.5 : 17.5,
         pos,
         yaw,
       });
@@ -2707,24 +2781,24 @@ export class AntakyaLivingWorld {
       t: number;
       speed: number;
     }> = [
-      { kind: 'yunus', routeIdx: 0, t: 0.14, speed: 17.5 },
-      { kind: 'yunus', routeIdx: 0, t: 0.62, speed: 17.5 },
-      { kind: 'yunus', routeIdx: 1, t: 0.32, speed: 17.0 },
-      { kind: 'yunus', routeIdx: 2, t: 0.45, speed: 17.8 },
-      { kind: 'yunus', routeIdx: 3, t: 0.22, speed: 17.2 },
-      { kind: 'yunus', routeIdx: 7, t: 0.55, speed: 17.5 },
-      { kind: 'police', routeIdx: 0, t: 0.35, speed: 15.5 },
-      { kind: 'police', routeIdx: 2, t: 0.18, speed: 15.5 },
-      { kind: 'police', routeIdx: 3, t: 0.72, speed: 15.2 },
-      { kind: 'police', routeIdx: 5, t: 0.42, speed: 15.5 },
-      { kind: 'jandarma', routeIdx: 4, t: 0.28, speed: 15.0 },
-      { kind: 'jandarma', routeIdx: 6, t: 0.65, speed: 15.0 },
-      { kind: 'jandarma', routeIdx: 2, t: 0.82, speed: 15.0 },
-      { kind: 'ambulance', routeIdx: 0, t: 0.48, speed: 16.0 },
-      { kind: 'ambulance', routeIdx: 7, t: 0.19, speed: 16.0 },
-      { kind: 'fire_truck', routeIdx: 3, t: 0.44, speed: 14.5 },
-      { kind: 'fire_truck', routeIdx: 7, t: 0.81, speed: 14.5 },
-      { kind: 'ptt_van', routeIdx: 1, t: 0.74, speed: 13.0 },
+      { kind: 'yunus', routeIdx: 0, t: 0.14, speed: 23.5 },
+      { kind: 'yunus', routeIdx: 0, t: 0.62, speed: 23.5 },
+      { kind: 'yunus', routeIdx: 1, t: 0.32, speed: 22.8 },
+      { kind: 'yunus', routeIdx: 2, t: 0.45, speed: 23.8 },
+      { kind: 'yunus', routeIdx: 3, t: 0.22, speed: 23.0 },
+      { kind: 'yunus', routeIdx: 7, t: 0.55, speed: 23.5 },
+      { kind: 'police', routeIdx: 0, t: 0.35, speed: 20.5 },
+      { kind: 'police', routeIdx: 2, t: 0.18, speed: 20.5 },
+      { kind: 'police', routeIdx: 3, t: 0.72, speed: 20.0 },
+      { kind: 'police', routeIdx: 5, t: 0.42, speed: 20.5 },
+      { kind: 'jandarma', routeIdx: 4, t: 0.28, speed: 20.0 },
+      { kind: 'jandarma', routeIdx: 6, t: 0.65, speed: 20.0 },
+      { kind: 'jandarma', routeIdx: 2, t: 0.82, speed: 20.0 },
+      { kind: 'ambulance', routeIdx: 0, t: 0.48, speed: 21.5 },
+      { kind: 'ambulance', routeIdx: 7, t: 0.19, speed: 21.5 },
+      { kind: 'fire_truck', routeIdx: 3, t: 0.44, speed: 19.2 },
+      { kind: 'fire_truck', routeIdx: 7, t: 0.81, speed: 19.2 },
+      { kind: 'ptt_van', routeIdx: 1, t: 0.74, speed: 17.6 },
     ];
     for (let i = 0; i < patrolSpecs.length; i++) {
       const ps = patrolSpecs[i];
@@ -2761,26 +2835,26 @@ export class AntakyaLivingWorld {
       speed: number;
       stopsAtBusStops?: boolean;
     }> = [
-      { kind: 'tirbitor_produce', routeIdx: 1, t: 0.24, speed: 9.2 },
-      { kind: 'tirbitor_produce', routeIdx: 3, t: 0.58, speed: 9.0 },
-      { kind: 'tirbitor_produce', routeIdx: 5, t: 0.16, speed: 9.2 },
-      { kind: 'produce_truck', routeIdx: 0, t: 0.28, speed: 12.2 },
-      { kind: 'produce_truck', routeIdx: 2, t: 0.64, speed: 12.5 },
-      { kind: 'produce_truck', routeIdx: 7, t: 0.38, speed: 12.0 },
-      { kind: 'dump_truck', routeIdx: 2, t: 0.35, speed: 11.4 },
-      { kind: 'dump_truck', routeIdx: 6, t: 0.44, speed: 11.6 },
-      { kind: 'dump_truck', routeIdx: 4, t: 0.72, speed: 11.2 },
-      { kind: 'excavator', routeIdx: 6, t: 0.18, speed: 7.4 },
-      { kind: 'excavator', routeIdx: 7, t: 0.64, speed: 7.4 },
-      { kind: 'excavator', routeIdx: 1, t: 0.85, speed: 7.4 },
-      { kind: 'minibus', routeIdx: 0, t: 0.42, speed: 13.0, stopsAtBusStops: true },
-      { kind: 'minibus', routeIdx: 2, t: 0.46, speed: 13.0, stopsAtBusStops: true },
-      { kind: 'minibus', routeIdx: 3, t: 0.62, speed: 13.0, stopsAtBusStops: true },
-      { kind: 'minibus', routeIdx: 7, t: 0.26, speed: 13.0, stopsAtBusStops: true },
-      { kind: 'city_bus', routeIdx: 0, t: 0.76, speed: 11.8, stopsAtBusStops: true },
-      { kind: 'city_bus', routeIdx: 2, t: 0.12, speed: 11.8, stopsAtBusStops: true },
-      { kind: 'city_bus', routeIdx: 3, t: 0.31, speed: 11.8, stopsAtBusStops: true },
-      { kind: 'city_bus', routeIdx: 7, t: 0.52, speed: 11.8, stopsAtBusStops: true },
+      { kind: 'tirbitor_produce', routeIdx: 1, t: 0.24, speed: 12.6 },
+      { kind: 'tirbitor_produce', routeIdx: 3, t: 0.58, speed: 12.2 },
+      { kind: 'tirbitor_produce', routeIdx: 5, t: 0.16, speed: 12.6 },
+      { kind: 'produce_truck', routeIdx: 0, t: 0.28, speed: 16.4 },
+      { kind: 'produce_truck', routeIdx: 2, t: 0.64, speed: 16.8 },
+      { kind: 'produce_truck', routeIdx: 7, t: 0.38, speed: 16.2 },
+      { kind: 'dump_truck', routeIdx: 2, t: 0.35, speed: 15.6 },
+      { kind: 'dump_truck', routeIdx: 6, t: 0.44, speed: 15.8 },
+      { kind: 'dump_truck', routeIdx: 4, t: 0.72, speed: 15.4 },
+      { kind: 'excavator', routeIdx: 6, t: 0.18, speed: 10.8 },
+      { kind: 'excavator', routeIdx: 7, t: 0.64, speed: 10.8 },
+      { kind: 'excavator', routeIdx: 1, t: 0.85, speed: 10.8 },
+      { kind: 'minibus', routeIdx: 0, t: 0.42, speed: 17.5, stopsAtBusStops: true },
+      { kind: 'minibus', routeIdx: 2, t: 0.46, speed: 17.5, stopsAtBusStops: true },
+      { kind: 'minibus', routeIdx: 3, t: 0.62, speed: 17.5, stopsAtBusStops: true },
+      { kind: 'minibus', routeIdx: 7, t: 0.26, speed: 17.5, stopsAtBusStops: true },
+      { kind: 'city_bus', routeIdx: 0, t: 0.76, speed: 16.0, stopsAtBusStops: true },
+      { kind: 'city_bus', routeIdx: 2, t: 0.12, speed: 16.0, stopsAtBusStops: true },
+      { kind: 'city_bus', routeIdx: 3, t: 0.31, speed: 16.0, stopsAtBusStops: true },
+      { kind: 'city_bus', routeIdx: 7, t: 0.52, speed: 16.0, stopsAtBusStops: true },
     ];
     for (let i = 0; i < specialtySpecs.length; i++) {
       const ss = specialtySpecs[i];
@@ -2971,12 +3045,15 @@ export class AntakyaLivingWorld {
 
     for (const car of this.trafficAgents) {
       hydrateRig(car.rig);
+      enableShadows(car.rig.group, false, false);
     }
     for (const parked of this.parkedCityRigs) {
       hydrateRig(parked);
+      enableShadows(parked.group, false, false);
     }
     for (const parkedEm of this.parkedEmergencyRigs) {
       hydrateRig(parkedEm);
+      enableShadows(parkedEm.group, false, false);
     }
 
     if (templates.treeTemplate) {
@@ -3001,33 +3078,58 @@ export class AntakyaLivingWorld {
   }
 
   private async hydrateCharacterGlbModels(textures: ProceduralTexturePack): Promise<void> {
-    const jobs: Array<{ id: CharacterId; rig: CharacterRig; outfit: OutfitId }> = [];
+    const yieldFrame = (): Promise<void> =>
+      typeof window !== 'undefined'
+        ? new Promise((resolve) => window.setTimeout(resolve, 10))
+        : Promise.resolve();
+
+    const jobs: Array<{
+      id: CharacterId;
+      rig: CharacterRig;
+      outfit: OutfitId;
+      isHero: boolean;
+      distSqFromCenter: number;
+    }> = [];
     for (const npc of this.npcs) {
+      const dx = npc.pos.x;
+      const dz = npc.pos.z + 40;
       jobs.push({
         id: npc.id,
         rig: npc.rig,
         outfit: this.npcOutfitById.get(npc.id) ?? 'antakya_velvet',
+        isHero: true,
+        distSqFromCenter: dx * dx + dz * dz,
       });
     }
+    // Prioritize controlled NPC and central Atatürk Bulvarı NPCs first
+    jobs.sort((a, b) => {
+      if (a.id === this.controlledNpcId) return -1;
+      if (b.id === this.controlledNpcId) return 1;
+      return a.distSqFromCenter - b.distSqFromCenter;
+    });
     for (const vNpc of this.titleVignetteNpcs) {
       jobs.push({
         id: vNpc.id,
         rig: vNpc.rig,
         outfit: this.npcOutfitById.get(vNpc.id) ?? 'holiday_knit',
+        isHero: false,
+        distSqFromCenter: 0,
       });
     }
 
-    // Load in batches of 4 so the browser frame stays responsive while hydrating all 26 models
-    const batchSize = 4;
+    // Load in batches of 2 with short frame yields so FPS never hitches during world startup
+    const batchSize = 2;
     for (let i = 0; i < jobs.length; i += batchSize) {
       if (this.disposed) return;
       const batch = jobs.slice(i, i + batchSize);
       await Promise.all(
         batch.map(async (job) => {
+          const isPlayer = job.isHero && job.id === this.controlledNpcId;
           const res = await loadCharacter(job.id, {
             textures,
             targetRig: job.rig,
             cartoonToon: false,
+            normalization: { castShadow: isPlayer },
             shouldAbort: () => this.disposed,
           });
           if (!this.disposed && res.source === 'glb') {
@@ -3035,35 +3137,46 @@ export class AntakyaLivingWorld {
           }
         }),
       );
+      await yieldFrame();
     }
 
     if (this.disposed) return;
 
     const citizenCharIds = CHARACTERS.filter((c) => c.id !== 'hamdi').map((c) => c.id);
 
-    // Hydrate all foot patrols (Polis, Jandarma, Zabita) with real 3D police.glb meshes
-    await Promise.all(
-      this.footPatrols.map(async (officer) => {
-        const ctrl = await createClonedPoliceGlbModel({
-          targetHeight: 1.92,
-          forwardRotationY: 0,
-          role: officer.role,
-        });
-        if (!ctrl || this.disposed) {
-          ctrl?.dispose();
-          return;
-        }
-        officer.fallbackBody.visible = false;
-        officer.visualSlot.clear();
-        officer.visualSlot.add(ctrl.mountGroup);
-        officer.glbCtrl = ctrl;
-      }),
-    );
-
-    // Hydrate all street/market/mall shoppers with cloned 3D GLB character meshes
-    for (let i = 0; i < this.shoppers.length; i += 4) {
+    // Hydrate all foot patrols (Polis, Jandarma, Zabita) with real 3D police.glb meshes (no shadow-pass cost)
+    for (let i = 0; i < this.footPatrols.length; i += 2) {
       if (this.disposed) return;
-      const slice = this.shoppers.slice(i, i + 4);
+      await Promise.all(
+        this.footPatrols.slice(i, i + 2).map(async (officer) => {
+          const ctrl = await createClonedPoliceGlbModel({
+            targetHeight: 1.92,
+            forwardRotationY: 0,
+            role: officer.role,
+            castShadow: false,
+          });
+          if (!ctrl || this.disposed) {
+            ctrl?.dispose();
+            return;
+          }
+          officer.fallbackBody.visible = false;
+          officer.visualSlot.clear();
+          officer.visualSlot.add(ctrl.mountGroup);
+          officer.glbCtrl = ctrl;
+        }),
+      );
+      await yieldFrame();
+    }
+
+    // Hydrate all street/market/mall shoppers in small yielded batches (nearest central ones first)
+    const sortedShoppers = [...this.shoppers].sort(
+      (a, b) =>
+        a.pos.x * a.pos.x + (a.pos.z + 40) * (a.pos.z + 40) -
+        (b.pos.x * b.pos.x + (b.pos.z + 40) * (b.pos.z + 40)),
+    );
+    for (let i = 0; i < sortedShoppers.length; i += 2) {
+      if (this.disposed) return;
+      const slice = sortedShoppers.slice(i, i + 2);
       await Promise.all(
         slice.map(async (sh, offset) => {
           const charId = citizenCharIds[(i + offset) % citizenCharIds.length];
@@ -3073,6 +3186,7 @@ export class AntakyaLivingWorld {
             coatTintHex: sh.coatHex,
             pantsTintHex: sh.pantsHex,
             initialState: 'walk',
+            castShadow: false,
           });
           if (!built || this.disposed) {
             built?.controller.dispose();
@@ -3087,6 +3201,7 @@ export class AntakyaLivingWorld {
           sh.glbCtrl = built.controller;
         }),
       );
+      await yieldFrame();
     }
 
     // Hydrate all bus stop waiters with cloned 3D GLB character meshes
@@ -3101,6 +3216,7 @@ export class AntakyaLivingWorld {
             forwardRotationY: 0,
             coatTintHex: waiter.coatHex,
             initialState: 'idle',
+            castShadow: false,
           });
           if (!built || this.disposed) {
             built?.controller.dispose();
@@ -3112,11 +3228,14 @@ export class AntakyaLivingWorld {
           waiter.glbCtrl = built.controller;
         }),
       );
+      await yieldFrame();
     }
 
     // Hydrate all static NPC slots (shop clerks, cashiers, tram waiters, tractor drivers, diners)
+    this.root.updateMatrixWorld(true);
     const staticSlots: Array<{
       slot: THREE.Object3D;
+      worldPos: THREE.Vector3;
       meta: {
         coatHex?: number;
         state?: 'idle' | 'talk';
@@ -3136,15 +3255,17 @@ export class AntakyaLivingWorld {
           }
         | undefined;
       if (meta) {
-        staticSlots.push({ slot: obj, meta });
+        const worldPos = new THREE.Vector3();
+        obj.getWorldPosition(worldPos);
+        staticSlots.push({ slot: obj, worldPos, meta });
       }
     });
 
-    for (let i = 0; i < staticSlots.length; i += 4) {
+    for (let i = 0; i < staticSlots.length; i += 2) {
       if (this.disposed) return;
-      const batch = staticSlots.slice(i, i + 4);
+      const batch = staticSlots.slice(i, i + 2);
       await Promise.all(
-        batch.map(async ({ slot, meta }, offset) => {
+        batch.map(async ({ slot, worldPos, meta }, offset) => {
           const charId =
             meta.charId ?? citizenCharIds[(i + offset + 5) % citizenCharIds.length];
           const built = await createClonedCharacterGlbModel(charId, {
@@ -3152,6 +3273,7 @@ export class AntakyaLivingWorld {
             forwardRotationY: meta.forwardRotationY ?? 0,
             coatTintHex: meta.coatHex,
             initialState: meta.state ?? 'idle',
+            castShadow: false,
           });
           if (!built || this.disposed) {
             built?.controller.dispose();
@@ -3164,9 +3286,13 @@ export class AntakyaLivingWorld {
           this.staticGlbNpcSlots.push({
             ctrl: built.controller,
             state: meta.state ?? 'idle',
+            worldPos,
+            slot,
+            accumDt: 0,
           });
         }),
       );
+      await yieldFrame();
     }
   }
 
@@ -3329,7 +3455,7 @@ export class AntakyaLivingWorld {
         yaw: initYaw,
         walkPhase: idx * 0.9,
         phaseOffset,
-        speed: 2.2 + (idx % 5) * 0.18,
+        speed: 3.4 + (idx % 5) * 0.28,
         routine: 'stroll',
         isMoving: false,
         isSeated: false,
@@ -3492,7 +3618,12 @@ export class AntakyaLivingWorld {
   }
 
   public setControlledNpc(charId: CharacterId | null): NpcAgent | null {
+    const prevId = this.controlledNpcId;
     this.controlledNpcId = charId;
+    if (prevId && prevId !== charId) {
+      const prevNpc = this.npcs.find((n) => n.id === prevId);
+      if (prevNpc) enableShadows(prevNpc.rig.root, false, false);
+    }
     if (!charId) return null;
     const npc = this.npcs.find((n) => n.id === charId) ?? null;
     if (npc) {
@@ -3501,7 +3632,9 @@ export class AntakyaLivingWorld {
       npc.cameraProp.visible = false;
       npc.flashMesh.visible = false;
       npc.rig.visual.position.set(0, 0, 0);
+      enableShadows(npc.rig.root, true, false);
     }
+    this.lastRosterSyncSec = -1;
     return npc;
   }
 
@@ -3604,22 +3737,37 @@ export class AntakyaLivingWorld {
     pos.x = THREE.MathUtils.clamp(pos.x, this.mapBounds.minX, this.mapBounds.maxX);
     pos.z = THREE.MathUtils.clamp(pos.z, this.mapBounds.minZ, this.mapBounds.maxZ);
 
-    for (const box of this.colliders) {
-      const minX = box.minX - radius;
-      const maxX = box.maxX + radius;
-      const minZ = box.minZ - radius;
-      const maxZ = box.maxZ + radius;
+    const keys = getColliderGridKeys(
+      pos.x - radius,
+      pos.x + radius,
+      pos.z - radius,
+      pos.z + radius,
+      64,
+    );
+    this._colliderSeen.clear();
+    for (let k = 0; k < keys.length; k++) {
+      const bucket = this.colliderGrid.get(keys[k]);
+      if (!bucket) continue;
+      for (let b = 0; b < bucket.length; b++) {
+        const box = bucket[b];
+        if (this._colliderSeen.has(box)) continue;
+        this._colliderSeen.add(box);
+        const minX = box.minX - radius;
+        const maxX = box.maxX + radius;
+        const minZ = box.minZ - radius;
+        const maxZ = box.maxZ + radius;
 
-      if (pos.x > minX && pos.x < maxX && pos.z > minZ && pos.z < maxZ) {
-        const pushLeft = pos.x - minX;
-        const pushRight = maxX - pos.x;
-        const pushFront = pos.z - minZ;
-        const pushBack = maxZ - pos.z;
-        const minPush = Math.min(pushLeft, pushRight, pushFront, pushBack);
-        if (minPush === pushLeft) pos.x = minX;
-        else if (minPush === pushRight) pos.x = maxX;
-        else if (minPush === pushFront) pos.z = minZ;
-        else pos.z = maxZ;
+        if (pos.x > minX && pos.x < maxX && pos.z > minZ && pos.z < maxZ) {
+          const pushLeft = pos.x - minX;
+          const pushRight = maxX - pos.x;
+          const pushFront = pos.z - minZ;
+          const pushBack = maxZ - pos.z;
+          const minPush = Math.min(pushLeft, pushRight, pushFront, pushBack);
+          if (minPush === pushLeft) pos.x = minX;
+          else if (minPush === pushRight) pos.x = maxX;
+          else if (minPush === pushFront) pos.z = minZ;
+          else pos.z = maxZ;
+        }
       }
     }
   }
@@ -3673,14 +3821,18 @@ export class AntakyaLivingWorld {
     this.resolveStaticColliders(pos, radius);
   }
 
-  private resolveNpcSeparations(): void {
+  private resolveNpcSeparations(focusPos: THREE.Vector3): void {
     const minNpcSep = 1.08;
     const minPatrolSep = 1.0;
+    const nearRadiusSq = 110 * 110;
 
     for (let pass = 0; pass < 2; pass++) {
       for (let i = 0; i < this.npcs.length; i++) {
         const a = this.npcs[i];
         if (a.isSeated) continue;
+        const fdx = a.pos.x - focusPos.x;
+        const fdz = a.pos.z - focusPos.z;
+        if (fdx * fdx + fdz * fdz > nearRadiusSq) continue;
         const aAnchored = a.id === this.controlledNpcId;
 
         for (let j = i + 1; j < this.npcs.length; j++) {
@@ -3744,7 +3896,10 @@ export class AntakyaLivingWorld {
     }
 
     for (const npc of this.npcs) {
-      if (npc.isSeated || npc.id === this.controlledNpcId) continue;
+      if (npc.isSeated || npc.id === this.controlledNpcId || !npc.isMoving) continue;
+      const fdx = npc.pos.x - focusPos.x;
+      const fdz = npc.pos.z - focusPos.z;
+      if (fdx * fdx + fdz * fdz > nearRadiusSq) continue;
       this.resolveStaticColliders(npc.pos, 0.45);
     }
   }
@@ -3871,8 +4026,8 @@ export class AntakyaLivingWorld {
         ? 1.0
         : isMoving
           ? isSprinting
-            ? 1.32
-            : 1.22
+            ? 1.45
+            : 1.28
           : isHeroSpeaking
             ? 0.9
             : 0.65;
@@ -3897,19 +4052,21 @@ export class AntakyaLivingWorld {
     this.applyNpcPose(npc, dt, isHeroSpeaking, isHeroListening);
   }
 
-  private updateTrafficVehicles(dt: number): void {
-    this.sirenPhase += dt * 9.5;
+  private updateTrafficVehicles(dt: number, focusPos: THREE.Vector3): void {
+    this.sirenPhase += dt * 11.0;
     const flashA = Math.sin(this.sirenPhase) >= 0 ? 1.8 : 0.15;
     const flashB = Math.sin(this.sirenPhase) < 0 ? 1.8 : 0.15;
+    const vehicleVisSq = 235 * 235;
+    const animStepMod = this.lodFrameCounter % 3 === 0;
 
     for (const stop of this.busStops) {
-      stop.waveIntensity = Math.max(0, stop.waveIntensity - dt * 0.65);
+      stop.waveIntensity = Math.max(0, stop.waveIntensity - dt * 0.75);
     }
 
     for (const car of this.trafficAgents) {
       if (car.dwellTimer && car.dwellTimer > 0) {
         car.dwellTimer = Math.max(0, car.dwellTimer - dt);
-        if (car.rig.lightbarA) {
+        if (car.rig.group.visible && car.rig.lightbarA) {
           (car.rig.lightbarA.material as THREE.MeshStandardMaterial).emissiveIntensity = flashA;
         }
         continue;
@@ -3921,7 +4078,7 @@ export class AntakyaLivingWorld {
           const sdx = car.pos.x - stop.spec.waitSpotX;
           const sdz = car.pos.z - stop.spec.waitSpotZ;
           if (sdx * sdx + sdz * sdz < 4.5 * 4.5) {
-            car.dwellTimer = 3.0;
+            car.dwellTimer = 1.25;
             car.lastStopId = stop.spec.id;
             stop.waveIntensity = 1.0;
             break;
@@ -3952,14 +4109,23 @@ export class AntakyaLivingWorld {
         car.pos.x += (dx / dist) * step;
         car.pos.z += (dz / dist) * step;
         const desiredYaw = Math.atan2(dx, dz);
-        car.yaw = lerpAngle(car.yaw, desiredYaw, 7.5, dt);
+        car.yaw = lerpAngle(car.yaw, desiredYaw, 9.5, dt);
       }
+
+      const fdx = car.pos.x - focusPos.x;
+      const fdz = car.pos.z - focusPos.z;
+      const inView = fdx * fdx + fdz * fdz <= vehicleVisSq;
+      if (!inView) {
+        if (car.rig.group.visible) car.rig.group.visible = false;
+        continue;
+      }
+      if (!car.rig.group.visible) car.rig.group.visible = true;
 
       // Köprü rampasında (-116 <= x <= -60) aracı köprü asfaltı seviyesine kaldır
       const onDeck = car.pos.x >= -111 && car.pos.x <= -65;
       const onRamp = !onDeck && car.pos.x >= -116 && car.pos.x <= -60;
       const targetY = onDeck ? 0.51 : onRamp ? 0.26 : 0.01;
-      car.pos.y += (targetY - car.pos.y) * Math.min(1, dt * 10);
+      car.pos.y += (targetY - car.pos.y) * Math.min(1, dt * 12);
 
       car.rig.group.position.copy(car.pos);
       car.rig.group.rotation.y = car.yaw;
@@ -3980,13 +4146,28 @@ export class AntakyaLivingWorld {
       }
     }
 
-    // Otobüs & Minibüs durağında bekleyen yolcuların el sallama/adım animasyonu
+    // Otobüs & Minibüs durağında bekleyen yolcular (Mesafe LOD)
     for (const stop of this.busStops) {
+      const sdx = stop.spec.x - focusPos.x;
+      const sdz = stop.spec.z - focusPos.z;
+      const lod = computeFreeRoamEntityLod(sdx * sdx + sdz * sdz);
+      if (lod === 'hidden' || lod === 'frozen') continue;
+
+      const wave = stop.waveIntensity;
       for (const w of stop.waiters) {
-        w.phase += dt * 3.4;
-        const wave = stop.waveIntensity;
+        w.phase += dt * 3.8;
         if (w.glbCtrl?.active) {
-          w.glbCtrl.update(dt, wave > 0.12 ? 'wave' : 'idle', 0.85);
+          if (lod === 'full') {
+            w.glbCtrl.update(dt, wave > 0.12 ? 'wave' : 'idle', 0.9);
+          } else {
+            const accum = (this._lodAccumMap.get(w) ?? 0) + dt;
+            if (animStepMod) {
+              w.glbCtrl.update(accum, wave > 0.12 ? 'wave' : 'idle', 0.9);
+              this._lodAccumMap.set(w, 0);
+            } else {
+              this._lodAccumMap.set(w, accum);
+            }
+          }
           w.group.position.y = w.baseY;
         } else {
           w.rightArm.rotation.x = wave > 0.1 ? -1.45 + Math.sin(w.phase * 2.2) * 0.32 * wave : 0;
@@ -3996,62 +4177,83 @@ export class AntakyaLivingWorld {
       }
     }
 
-    // Dükkân, Zincir Market & AVM müşterileri (elinde alışveriş poşetli giriş-çıkış)
+    // Dükkân, Zincir Market & AVM müşterileri (Mesafe LOD + Hızlı tempo)
     for (const sh of this.shoppers) {
       let isShopperMoving = true;
       if (sh.dwellTimer > 0) {
         isShopperMoving = false;
         sh.dwellTimer = Math.max(0, sh.dwellTimer - dt);
-        sh.walkPhase += dt * 1.8;
+        sh.walkPhase += dt * 2.0;
         if (sh.carryBothBagsOnExit) {
           sh.rightBag.visible = true;
         }
-        if (sh.glbCtrl?.active) {
-          sh.glbCtrl.update(dt, 'idle', 0.8);
-          sh.group.position.copy(sh.pos);
-          sh.group.rotation.y = sh.yaw;
+      } else {
+        const wp = sh.waypoints[sh.waypointIdx];
+        const dx = wp.x - sh.pos.x;
+        const dz = wp.z - sh.pos.z;
+        const dist = Math.hypot(dx, dz);
+        if (dist < 0.35) {
+          const arrivedIdx = sh.waypointIdx;
+          sh.waypointIdx = (sh.waypointIdx + 1) % sh.waypoints.length;
+          if (sh.dwellWaypointIndices.has(arrivedIdx)) {
+            sh.dwellTimer = 1.05;
+          }
         } else {
-          sh.leftLeg.rotation.x = 0;
-          sh.rightLeg.rotation.x = 0;
-          sh.leftArm.rotation.x = Math.sin(sh.walkPhase) * 0.12;
-          sh.rightArm.rotation.x = -0.25 + Math.sin(sh.walkPhase * 1.3) * 0.12;
+          const step = Math.min(dist, sh.speed * dt);
+          sh.pos.x += (dx / dist) * step;
+          sh.pos.z += (dz / dist) * step;
+          const desiredYaw = Math.atan2(dx, dz);
+          sh.yaw = lerpAngle(sh.yaw, desiredYaw, 10, dt);
         }
-        continue;
+        sh.walkPhase += dt * sh.speed * 3.1;
       }
 
-      const wp = sh.waypoints[sh.waypointIdx];
-      const dx = wp.x - sh.pos.x;
-      const dz = wp.z - sh.pos.z;
-      const dist = Math.hypot(dx, dz);
-      if (dist < 0.35) {
-        const arrivedIdx = sh.waypointIdx;
-        sh.waypointIdx = (sh.waypointIdx + 1) % sh.waypoints.length;
-        if (sh.dwellWaypointIndices.has(arrivedIdx)) {
-          sh.dwellTimer = 2.6;
-        }
-      } else {
-        const step = Math.min(dist, sh.speed * dt);
-        sh.pos.x += (dx / dist) * step;
-        sh.pos.z += (dz / dist) * step;
-        const desiredYaw = Math.atan2(dx, dz);
-        sh.yaw = lerpAngle(sh.yaw, desiredYaw, 8.5, dt);
+      const fdx = sh.pos.x - focusPos.x;
+      const fdz = sh.pos.z - focusPos.z;
+      const lod = computeFreeRoamEntityLod(fdx * fdx + fdz * fdz);
+      if (lod === 'hidden') {
+        if (sh.group.visible) sh.group.visible = false;
+        continue;
       }
-      sh.walkPhase += dt * sh.speed * 3.1;
+      if (!sh.group.visible) sh.group.visible = true;
+
+      sh.group.position.copy(sh.pos);
+      sh.group.rotation.y = sh.yaw;
+
+      if (lod === 'frozen') continue;
+
       if (sh.glbCtrl?.active) {
-        sh.glbCtrl.update(dt, isShopperMoving ? 'walk' : 'idle', Math.max(0.85, sh.speed * 0.44));
-        const sway = Math.sin(sh.walkPhase) * 0.025;
-        sh.leftBag.position.y = 0.72 + sway;
-        sh.rightBag.position.y = 0.72 - sway;
-      } else {
+        const animState = isShopperMoving ? 'walk' : 'idle';
+        const animScale = isShopperMoving ? Math.max(0.95, sh.speed * 0.42) : 0.85;
+        if (lod === 'full') {
+          sh.glbCtrl.update(dt, animState, animScale);
+        } else {
+          const accum = (this._lodAccumMap.get(sh) ?? 0) + dt;
+          if (animStepMod) {
+            sh.glbCtrl.update(accum, animState, animScale);
+            this._lodAccumMap.set(sh, 0);
+          } else {
+            this._lodAccumMap.set(sh, accum);
+          }
+        }
+        if (isShopperMoving) {
+          const sway = Math.sin(sh.walkPhase) * 0.025;
+          sh.leftBag.position.y = 0.72 + sway;
+          sh.rightBag.position.y = 0.72 - sway;
+        }
+      } else if (isShopperMoving) {
         const swing = Math.sin(sh.walkPhase) * 0.56;
         sh.leftLeg.rotation.x = swing;
         sh.rightLeg.rotation.x = -swing;
         sh.leftArm.rotation.x = -0.18 - swing * 0.35;
         sh.rightArm.rotation.x = -0.18 + swing * 0.35;
         sh.torso.position.y = 0.88 + Math.abs(Math.sin(sh.walkPhase)) * 0.032;
+      } else {
+        sh.leftLeg.rotation.x = 0;
+        sh.rightLeg.rotation.x = 0;
+        sh.leftArm.rotation.x = Math.sin(sh.walkPhase) * 0.12;
+        sh.rightArm.rotation.x = -0.25 + Math.sin(sh.walkPhase * 1.3) * 0.12;
       }
-      sh.group.position.copy(sh.pos);
-      sh.group.rotation.y = sh.yaw;
     }
 
     // Gündüz Caddesi Ekspres Tramvay Hatları (trafikten bağımsız hızlı raylı ulaşım)
@@ -4079,7 +4281,7 @@ export class AntakyaLivingWorld {
         tram.x = targetStation.x;
         tram.stationIdx = nextIdx;
         tram.direction = nextDirection;
-        tram.dwellTimer = 2.4;
+        tram.dwellTimer = 1.2;
       } else {
         const moveSign = dx >= 0 ? 1 : -1;
         tram.x += moveSign * tram.speed * dt;
@@ -4088,10 +4290,15 @@ export class AntakyaLivingWorld {
           w.rotation.z -= wheelSpin;
         }
       }
-      tram.group.position.set(tram.x, 0.04, tram.trackZ);
+      const tramVisible =
+        Math.abs(tram.x - focusPos.x) <= 265 && Math.abs(tram.trackZ - focusPos.z) <= 265;
+      if (tram.group.visible !== tramVisible) tram.group.visible = tramVisible;
+      if (tramVisible) {
+        tram.group.position.set(tram.x, 0.04, tram.trackZ);
+      }
     }
 
-    // Yaya Devriye Polis, Jandarma ve Zabıta Animasyonu
+    // Yaya Devriye Polis, Jandarma ve Zabıta Animasyonu (Mesafe LOD)
     for (const officer of this.footPatrols) {
       const wp = officer.waypoints[officer.waypointIdx];
       const dx = wp.x - officer.pos.x;
@@ -4104,10 +4311,35 @@ export class AntakyaLivingWorld {
         officer.pos.x += (dx / dist) * step;
         officer.pos.z += (dz / dist) * step;
         const desiredYaw = Math.atan2(dx, dz);
-        officer.yaw = lerpAngle(officer.yaw, desiredYaw, 8, dt);
+        officer.yaw = lerpAngle(officer.yaw, desiredYaw, 10, dt);
       }
+
+      const fdx = officer.pos.x - focusPos.x;
+      const fdz = officer.pos.z - focusPos.z;
+      const lod = computeFreeRoamEntityLod(fdx * fdx + fdz * fdz);
+      if (lod === 'hidden') {
+        if (officer.group.visible) officer.group.visible = false;
+        continue;
+      }
+      if (!officer.group.visible) officer.group.visible = true;
+
+      officer.group.position.copy(officer.pos);
+      officer.group.rotation.y = officer.yaw;
+
+      if (lod === 'frozen') continue;
+
       if (officer.glbCtrl) {
-        officer.glbCtrl.update(dt, 'run', 0.56);
+        if (lod === 'full') {
+          officer.glbCtrl.update(dt, 'run', 0.72);
+        } else {
+          const accum = (this._lodAccumMap.get(officer) ?? 0) + dt;
+          if (animStepMod) {
+            officer.glbCtrl.update(accum, 'run', 0.72);
+            this._lodAccumMap.set(officer, 0);
+          } else {
+            this._lodAccumMap.set(officer, accum);
+          }
+        }
       } else {
         officer.walkPhase += dt * officer.speed * 3.2;
         const swing = Math.sin(officer.walkPhase) * 0.58;
@@ -4117,40 +4349,55 @@ export class AntakyaLivingWorld {
         officer.rightArm.rotation.x = swing * 0.75;
         officer.torso.position.y = 0.92 + Math.abs(Math.sin(officer.walkPhase)) * 0.035;
       }
-      officer.group.position.copy(officer.pos);
-      officer.group.rotation.y = officer.yaw;
     }
 
-    // Sabit Esnaf, Kasiyer, İstasyon Yolcusu & Harbiye Yemek Alanı 3D GLB NPC nefes/konuşma animasyonu
+    // Sabit Esnaf, Kasiyer, İstasyon Yolcusu & Harbiye Yemek Alanı 3D GLB NPC (Mesafe LOD)
     for (const slot of this.staticGlbNpcSlots) {
-      slot.ctrl.update(dt, slot.state, 0.78);
+      const fdx = slot.worldPos.x - focusPos.x;
+      const fdz = slot.worldPos.z - focusPos.z;
+      const lod = computeFreeRoamEntityLod(fdx * fdx + fdz * fdz);
+      if (lod === 'hidden' || lod === 'frozen') continue;
+      if (lod === 'full') {
+        slot.ctrl.update(dt, slot.state, 0.85);
+      } else {
+        slot.accumDt += dt;
+        if (animStepMod) {
+          slot.ctrl.update(slot.accumDt, slot.state, 0.85);
+          slot.accumDt = 0;
+        }
+      }
     }
 
     // Taş Su Kaynağı ve Harbiye Deresi sürekli akan su animasyonu + çocuk parkı salıncak & tahterevalli
-    const flowClock = this.sirenPhase * 0.25;
+    const flowClock = this.sirenPhase * 0.34;
     for (let i = 0; i < this.flowingWaterMeshes.length; i++) {
       const m = this.flowingWaterMeshes[i];
+      if (!m.visible) continue;
       const mat = m.material as THREE.MeshStandardMaterial;
       if (mat && mat.map) {
-        mat.map.offset.y = -(flowClock * 0.35 + i * 0.11) % 1;
+        mat.map.offset.y = -(flowClock * 0.55 + i * 0.11) % 1;
       }
-      mat.emissiveIntensity = 0.36 + Math.sin(flowClock * 2.2 + i) * 0.1;
+      mat.emissiveIntensity = 0.36 + Math.sin(flowClock * 2.4 + i) * 0.1;
     }
     for (let i = 0; i < this.playgroundSwings.length; i++) {
-      this.playgroundSwings[i].rotation.x = Math.sin(flowClock * 1.45 + i * 1.2) * 0.26;
+      this.playgroundSwings[i].rotation.x = Math.sin(flowClock * 2.1 + i * 1.2) * 0.28;
     }
     for (let i = 0; i < this.playgroundSeesaws.length; i++) {
-      this.playgroundSeesaws[i].rotation.z = Math.sin(flowClock * 1.2 + i) * 0.14;
+      this.playgroundSeesaws[i].rotation.z = Math.sin(flowClock * 1.7 + i) * 0.15;
     }
   }
 
   public update(dt: number, focusPos: THREE.Vector3): FreeRoamUpdateSummary {
+    this.lodFrameCounter = (this.lodFrameCounter + 1) % 60;
+    this.simClockSec += dt;
+    this.updateStaticCellVisibility(focusPos);
+
     this.dayCycleTime = (this.dayCycleTime + dt / this.dayCycleDurationSeconds) % 1;
     if (this.activeDialogue) {
       this.activeDialogue.talkPhase += dt;
     }
     const phaseInfo = getDayPhaseInfo(this.dayCycleTime);
-    this.updateTrafficVehicles(dt);
+    this.updateTrafficVehicles(dt, focusPos);
 
     for (let i = 0; i < this.landmarks.length; i++) {
       const lm = this.landmarks[i];
@@ -4167,13 +4414,14 @@ export class AntakyaLivingWorld {
     let activeCount = 0;
     let nearestNpcMessage: string | null = null;
     let nearestNpcDistSq = 22 * 22;
+    const animStepMod = this.lodFrameCounter % 3 === 0;
 
     for (const npc of this.npcs) {
-      npc.rig.root.visible = true;
-      npc.shadow.visible = true;
       activeCount++;
 
       if (npc.id === this.controlledNpcId) {
+        npc.rig.root.visible = true;
+        npc.shadow.visible = true;
         this.routineBreakdown.stroll++;
         npc.districtTitle = resolveAntakyaDistrictTitle(npc.pos);
         continue;
@@ -4182,12 +4430,14 @@ export class AntakyaLivingWorld {
       const isDialoguePartner =
         this.activeDialogue !== null && this.activeDialogue.partnerId === npc.id;
       if (isDialoguePartner && this.activeDialogue) {
+        npc.rig.root.visible = true;
+        npc.shadow.visible = true;
         this.routineBreakdown.stroll++;
         const playerNpc = this.getNpcById(this.activeDialogue.playerId);
         npc.isMoving = false;
         npc.isSeated = false;
         npc.pos.y = 0;
-        npc.walkPhase += dt * 2.1;
+        npc.walkPhase += dt * 2.4;
         if (playerNpc) {
           const facePlayerYaw = Math.atan2(
             -(playerNpc.pos.x - npc.pos.x),
@@ -4260,7 +4510,7 @@ export class AntakyaLivingWorld {
         npc.pos.z += (dz / dist) * step;
         npc.pos.y = 0;
         const moveYaw = Math.atan2(-dx, -dz);
-        npc.yaw = lerpAngle(npc.yaw, moveYaw, 8, dt);
+        npc.yaw = lerpAngle(npc.yaw, moveYaw, 10, dt);
         npc.walkPhase += dt * npc.speed * 3.1;
         npc.statusText =
           desiredRoutine === 'home'
@@ -4315,31 +4565,64 @@ export class AntakyaLivingWorld {
         }
       }
 
-      npc.districtTitle = resolveAntakyaDistrictTitle(npc.pos);
-      this.applyNpcPose(npc, dt);
-
       const pdx = focusPos.x - npc.pos.x;
       const pdz = focusPos.z - npc.pos.z;
       const pDistSq = pdx * pdx + pdz * pdz;
+      const lod = computeFreeRoamEntityLod(pDistSq);
+
       if (pDistSq < nearestNpcDistSq) {
         nearestNpcDistSq = pDistSq;
         nearestNpcMessage = npc.statusText;
       }
+
+      if (lod === 'hidden') {
+        if (npc.rig.root.visible) npc.rig.root.visible = false;
+        if (npc.shadow.visible) npc.shadow.visible = false;
+        continue;
+      }
+      if (!npc.rig.root.visible) npc.rig.root.visible = true;
+      if (!npc.shadow.visible) npc.shadow.visible = true;
+
+      npc.districtTitle = resolveAntakyaDistrictTitle(npc.pos);
+
+      if (lod === 'full') {
+        this.applyNpcPose(npc, dt);
+      } else if (lod === 'throttled') {
+        const accum = (this._lodAccumMap.get(npc) ?? 0) + dt;
+        if (animStepMod) {
+          this.applyNpcPose(npc, accum);
+          this._lodAccumMap.set(npc, 0);
+        } else {
+          this._lodAccumMap.set(npc, accum);
+        }
+      }
     }
 
-    // Keep all standing & strolling NPCs, patrol officers, and player separated so nobody clips through another
-    this.resolveNpcSeparations();
+    // Keep nearby standing & strolling NPCs, patrol officers, and player separated without clipping
+    this.resolveNpcSeparations(focusPos);
     for (const npc of this.npcs) {
+      if (!npc.rig.root.visible) continue;
       npc.rig.root.position.copy(npc.pos);
       npc.rig.root.rotation.set(0, npc.yaw, 0);
       npc.shadow.position.set(npc.pos.x, 0.025, npc.pos.z);
       npc.shadow.scale.setScalar(npc.isSeated ? 0.95 : 1.32);
     }
-    for (const officer of this.footPatrols) {
-      officer.group.position.copy(officer.pos);
-    }
 
     const nearbySpot = this.getNearestLandmark(focusPos);
+
+    if (
+      this.cachedNpcsRoster.length === 0 ||
+      this.simClockSec - this.lastRosterSyncSec >= 0.45
+    ) {
+      this.lastRosterSyncSec = this.simClockSec;
+      this.cachedNpcsRoster = this.npcs.map((n) => ({
+        id: n.id,
+        name: n.name,
+        routine: n.routine,
+        statusText: n.statusText,
+        districtTitle: n.districtTitle,
+      }));
+    }
 
     return {
       dayPhaseId: phaseInfo.id,
@@ -4350,13 +4633,7 @@ export class AntakyaLivingWorld {
       activeNpcsCount: activeCount,
       routineBreakdown: { ...this.routineBreakdown },
       showcaseShots: this.showcaseShots,
-      npcsRoster: this.npcs.map((n) => ({
-        id: n.id,
-        name: n.name,
-        routine: n.routine,
-        statusText: n.statusText,
-        districtTitle: n.districtTitle,
-      })),
+      npcsRoster: this.cachedNpcsRoster,
       districtTitle: resolveAntakyaDistrictTitle(focusPos),
     };
   }
@@ -4395,7 +4672,7 @@ export class AntakyaLivingWorld {
       rig.visual.position.set(0, npc.isSeated ? -0.34 : 0, 0);
       rig.visual.rotation.set(0, 0, 0);
       if (npc.isMoving) {
-        rig.externalModel.update(dt, 'walk', Math.max(0.75, npc.speed * 0.42));
+        rig.externalModel.update(dt, 'walk', Math.min(1.65, Math.max(0.9, npc.speed * 0.36)));
       } else if (isTalking) {
         rig.externalModel.update(dt, 'talk', 0.9);
       } else if (isListening) {
@@ -4631,5 +4908,9 @@ export class AntakyaLivingWorld {
     this.flowingWaterMeshes.length = 0;
     this.playgroundSwings.length = 0;
     this.playgroundSeesaws.length = 0;
+    this.staticCells.clear();
+    this.colliderGrid.clear();
+    this._lodAccumMap.clear();
+    this.cachedNpcsRoster = [];
   }
 }

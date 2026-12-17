@@ -189,8 +189,8 @@ export const MALL_INTERIOR_STORES: readonly MallStoreSpec[] = [
 export const TRAM_CORRIDOR_Z = -200;
 export const TRAM_MIN_X = -462;
 export const TRAM_MAX_X = 442;
-export const TRAM_CRUISE_SPEED = 24.5;
-export const TRAM_EXPRESS_PLAYER_SPEED = 36.0;
+export const TRAM_CRUISE_SPEED = 32.0;
+export const TRAM_EXPRESS_PLAYER_SPEED = 48.0;
 
 export const TRAM_STATIONS: readonly TramStationSpec[] = [
   {

@@ -2360,14 +2360,86 @@ test('parked vehicles maintain >= 2.0m wall clearance, and new Free Roam landmar
   world.dispose();
 });
 
+test('Free Roam performance helpers cull distant cells/entities, index colliders in 64m buckets, and boost game tempo', async () => {
+  const THREE = await import('three');
+  const {
+    computeFreeRoamEntityLod,
+    getColliderGridKeys,
+    getPointColliderCellKey,
+    isSpatialCellVisible,
+  } = await import('./rules');
+  const { FREE_ROAM_SPRINT_SPEED, FREE_ROAM_WALK_SPEED } = await import('./engine');
+  const { TRAM_CRUISE_SPEED, TRAM_EXPRESS_PLAYER_SPEED } = await import('./freeRoamTransitData');
+  const { AntakyaLivingWorld } = await import('./freeRoamWorld');
 
+  // 1. LOD tier boundaries
+  assert.equal(computeFreeRoamEntityLod(0), 'full');
+  assert.equal(computeFreeRoamEntityLod(65 * 65), 'full');
+  assert.equal(computeFreeRoamEntityLod(66 * 66), 'throttled');
+  assert.equal(computeFreeRoamEntityLod(135 * 135), 'throttled');
+  assert.equal(computeFreeRoamEntityLod(136 * 136), 'frozen');
+  assert.equal(computeFreeRoamEntityLod(215 * 215), 'frozen');
+  assert.equal(computeFreeRoamEntityLod(216 * 216), 'hidden');
 
+  // 2. Spatial cell visibility and 64m collider grid bucket helpers
+  assert.equal(isSpatialCellVisible(0, 0, 280, -280, 285), true);
+  assert.equal(isSpatialCellVisible(0, 0, 290, 0, 285), false);
+  assert.equal(getPointColliderCellKey(10, -10, 64), '0:-1');
+  assert.deepEqual(getColliderGridKeys(-5, 70, 5, 60, 64), ['-1:0', '0:0', '1:0']);
 
+  // 3. Brisk, high-tempo Free Roam player and transit speeds
+  assert.ok(FREE_ROAM_WALK_SPEED >= 13.0, `Expected brisk walk speed >= 13, got ${FREE_ROAM_WALK_SPEED}`);
+  assert.ok(FREE_ROAM_SPRINT_SPEED >= 22.0, `Expected fast sprint speed >= 22, got ${FREE_ROAM_SPRINT_SPEED}`);
+  assert.ok(TRAM_CRUISE_SPEED >= 30.0);
+  assert.ok(TRAM_EXPRESS_PLAYER_SPEED >= 45.0);
 
+  // 4. Runtime culling hides distant NPCs (> 215m) and keeps nearby NPCs (<= 65m) visible
+  const dummyTex = () => new THREE.Texture() as unknown as import('three').CanvasTexture;
+  const dummyEntryMap = new Proxy(new Map(), {
+    get: (_t, prop) =>
+      prop === 'get'
+        ? () => ({
+            fabricTex: dummyTex(),
+            hairTex: dummyTex(),
+            skinTex: dummyTex(),
+            primaryTex: dummyTex(),
+            secondaryTex: dummyTex(),
+            deckTex: dummyTex(),
+          })
+        : () => undefined,
+  });
+  const mockTextures = new Proxy(
+    {},
+    {
+      get: (_target, prop) =>
+        prop === 'characterTextures' ||
+        prop === 'outfitTextures' ||
+        prop === 'skateboardDeckTextures'
+          ? dummyEntryMap
+          : prop === 'makeSignTex' || prop === 'makeAntakyaPlateTex'
+            ? () => dummyTex()
+            : prop === 'dispose'
+              ? () => {}
+              : dummyTex(),
+    },
+  ) as unknown as import('./textures').ProceduralTexturePack;
 
+  const world = new AntakyaLivingWorld(mockTextures);
+  world.setControlledNpc('furkan');
+  world.placeNpcAt('furkan', 0, -40, 0);
+  world.placeNpcAt('busra', 6, -42, 0);
+  world.placeNpcAt('hakan', 420, -420, 0);
+  world.update(0.016, new THREE.Vector3(0, 0, -40));
 
+  const nearNpc = world.getNpcById('busra');
+  const farNpc = world.getNpcById('hakan');
+  assert.ok(nearNpc && farNpc);
+  assert.equal(nearNpc.rig.root.visible, true);
+  assert.equal(farNpc.rig.root.visible, false);
 
-
-
-
-
+  // Collider grid still resolves local building walls cleanly
+  const buildingTestPos = new THREE.Vector3(16.0, 0, -82.0);
+  world.resolvePlayerCollision(buildingTestPos, 0.55, 'furkan');
+  assert.ok(Number.isFinite(buildingTestPos.x) && Number.isFinite(buildingTestPos.z));
+  world.dispose();
+});

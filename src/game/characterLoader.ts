@@ -2248,6 +2248,7 @@ export async function createClonedCharacterGlbModel(
     pantsTintHex?: number;
     shoesTintHex?: number;
     initialState?: CharacterAnimationState;
+    castShadow?: boolean;
   },
 ): Promise<{
   mountGroup: THREE.Group;
@@ -2264,6 +2265,7 @@ export async function createClonedCharacterGlbModel(
     ...(typeof options?.forwardRotationY === 'number'
       ? { forwardRotationY: options.forwardRotationY }
       : {}),
+    castShadow: options?.castShadow ?? false,
   });
 
   mountGroup.traverse((child) => {
@@ -2530,6 +2532,7 @@ export async function createClonedPoliceGlbModel(options?: {
   targetHeight?: number;
   forwardRotationY?: number;
   role?: 'polis' | 'jandarma' | 'zabita';
+  castShadow?: boolean;
 }): Promise<GlbChaserController | null> {
   const gltf = await getOrLoadPoliceGlbTemplate();
   if (!gltf || !gltf.scene) return null;
@@ -2539,7 +2542,7 @@ export async function createClonedPoliceGlbModel(options?: {
     targetHeight: options?.targetHeight ?? 1.92,
     groundY: 0,
     forwardRotationY: options?.forwardRotationY ?? 0,
-    castShadow: true,
+    castShadow: options?.castShadow ?? false,
     receiveShadow: false,
   });
   if (options?.role === 'jandarma' || options?.role === 'zabita') {
